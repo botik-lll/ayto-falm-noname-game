@@ -1,5 +1,865 @@
 
 --==================================================
+-- KAIROX AUTO FARM V4
+-- DAMAGE PROTECTION + AUTO RELOAD
+-- ONE RAW | SAME SERVER REJOIN
+--==================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local VIM = game:GetService("VirtualInputManager")
+local TeleportService = game:GetService("TeleportService")
+
+--==================================================
+-- AUTO LOADER
+--==================================================
+
+local SCRIPT_URL = "https://raw.githubusercontent.com/botik-lll/ayto-falm-noname-game/main/auto%20farm"
+
+local player
+repeat
+    player = Players.LocalPlayer
+    task.wait(0.2)
+until player
+
+local queue = queue_on_teleport
+    or queueonteleport
+    or (syn and syn.queue_on_teleport)
+
+if queue then
+    player.OnTeleport:Connect(function(state)
+        if state == Enum.TeleportState.Started then
+            pcall(function()
+                queue('loadstring(game:HttpGet("' ..
+                    SCRIPT_URL .. '"))()')
+            end)
+            print("[KAIROX] RELOAD QUEUED")
+        end
+    end)
+else
+    warn("[KAIROX] TELEPORT QUEUE API NOT FOUND")
+end
+
+--==================================================
+-- WAIT FOR CHARACTER
+--==================================================
+
+local character
+repeat
+    character = player.Character
+    task.wait(0.2)
+until character
+
+local function waitForObject(parentFunction, childName)
+    while true do
+        local parent = parentFunction()
+
+        if parent then
+            local success, object = pcall(function()
+                return parent:WaitForChild(childName, 5)
+            end)
+
+            if success and object then
+                return object
+            end
+        end
+
+        task.wait(0.5)
+    end
+end
+
+--==================================================
+-- GAME OBJECTS
+--==================================================
+
+local folder = waitForObject(function()
+    return workspace
+end, "HSChests")
+
+local gui = waitForObject(function()
+    return player:FindFirstChild("PlayerGui")
+end, "HideAndSeek")
+
+local units = waitForObject(function()
+    return gui
+end, "Units")
+
+local seekerButton = waitForObject(function()
+    return units
+end, "Button")
+
+local chestGui = waitForObject(function()
+    return player:FindFirstChild("PlayerGui")
+end, "HSChests")
+
+local chestFrame = waitForObject(function()
+    return chestGui
+end, "Frame")
+
+local prompt = waitForObject(function()
+    return chestFrame
+end, "ChestPrompt")
+
+print("[KAIROX] GAME OBJECTS READY")
+
+--==================================================
+-- SETTINGS
+--==================================================
+
+local MAX_CHESTS = 6
+
+local TP_HEIGHT = 2
+local TP_OPEN_DELAY = 1.1
+
+local HOLD_SECONDS = 5
+local CHEST_DELAY = 0.5
+
+local PROMPT_TIMEOUT = 5
+local OPEN_TIMEOUT = 30
+
+local DAMAGE_RETRY_DELAY = 0.6
+local MAX_OPEN_ATTEMPTS = 10
+
+local FAILED_RETRY_DELAY = 3
+
+local SAFE_HEIGHT = 15
+local SAFE_PLATFORM_SIZE = Vector3.new(30, 1, 30)
+
+local REJOIN_DELAY = 2
+local REJOIN_RETRY_DELAY = 3
+local REJOIN_TIMEOUT = 15
+
+--==================================================
+-- STATE
+--==================================================
+
+local collected = {}
+local inProgress = {}
+local failedUntil = {}
+
+local openedCount = 0
+
+local seekerClicked = false
+local running = true
+local rejoining = false
+local teleportFailed = false
+
+local busy = false
+local roundLimitReached = false
+
+local safePlatform = nil
+local safeCFrame = nil
+local safeMode = false
+
+--==================================================
+-- LOGS
+--==================================================
+
+local function log(...)
+    print("[KAIROX V4]", ...)
+end
+
+local function warnLog(...)
+    warn("[KAIROX V4]", ...)
+end
+
+--==================================================
+-- CHARACTER HELPERS
+--==================================================
+
+local function getCharacter()
+    return player.Character
+end
+
+local function getRoot()
+    local char = getCharacter()
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+    local char = getCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+--==================================================
+-- GUI TEXT
+--==================================================
+
+local function getText(object)
+    local result = ""
+
+    for _, v in ipairs(object:GetDescendants()) do
+        if v:IsA("TextLabel") or v:IsA("TextButton") then
+            result ..= " " .. v.Text
+        end
+    end
+
+    return result
+end
+
+--==================================================
+-- OPENED CHEST DETECTION
+--==================================================
+
+local function isOpened(chest)
+    if not chest or not chest.Parent then
+        return true
+    end
+
+    for name, value in pairs(chest:GetAttributes()) do
+        local lower = string.lower(name)
+
+        if string.find(lower, "open", 1, true) then
+            if value == true then
+                return true
+            end
+
+            if type(value) == "string"
+                and string.find(string.lower(value), "opened", 1, true) then
+                return true
+            end
+        end
+    end
+
+    for _, obj in ipairs(chest:GetDescendants()) do
+        if obj:IsA("BoolValue") then
+            local lower = string.lower(obj.Name)
+
+            if string.find(lower, "open", 1, true)
+                and obj.Value == true then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function confirmedOpened(chest)
+    if not chest or not chest.Parent then
+        return true
+    end
+
+    if isOpened(chest) then
+        return true
+    end
+
+    local text = getText(prompt)
+
+    if string.find(text, "Opened!", 1, true) then
+        return true
+    end
+
+    return false
+end
+
+--==================================================
+-- CHEST FINDER
+--==================================================
+
+local function getChests()
+    local result = {}
+
+    for _, chest in ipairs(folder:GetDescendants()) do
+        if chest:IsA("BasePart")
+            and chest.Name == "Chest"
+            and chest.Parent
+            and not collected[chest]
+            and not inProgress[chest]
+            and not isOpened(chest) then
+
+            local retryTime = failedUntil[chest] or 0
+
+            if os.clock() >= retryTime then
+                table.insert(result, chest)
+            end
+        end
+    end
+
+    local root = getRoot()
+
+    if root then
+        table.sort(result, function(a, b)
+            return (a.Position - root.Position).Magnitude
+                < (b.Position - root.Position).Magnitude
+        end)
+    end
+
+    return result
+end
+
+--==================================================
+-- NOCLIP
+--==================================================
+
+local function setNoClip(enabled, saved)
+    local char = getCharacter()
+
+    if not char then
+        return
+    end
+
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if enabled then
+                if saved[part] == nil then
+                    saved[part] = part.CanCollide
+                end
+
+                part.CanCollide = false
+            else
+                if saved[part] ~= nil then
+                    part.CanCollide = saved[part]
+                    saved[part] = nil
+                end
+            end
+        end
+    end
+end
+
+--==================================================
+-- SAFE PLATFORM
+--==================================================
+
+local function createSafePlatform()
+    local root = getRoot()
+
+    if not root then
+        return false
+    end
+
+    if safePlatform and safePlatform.Parent then
+        return true
+    end
+
+    safeCFrame = root.CFrame + Vector3.new(0, SAFE_HEIGHT, 0)
+
+    local platform = Instance.new("Part")
+    platform.Name = "KAIROX_SAFE_PLATFORM"
+    platform.Size = SAFE_PLATFORM_SIZE
+    platform.Anchored = true
+    platform.CanCollide = true
+    platform.CanTouch = false
+    platform.CanQuery = false
+    platform.Transparency = 1
+
+    platform.CFrame = safeCFrame * CFrame.new(0, -3.5, 0)
+    platform.Parent = workspace
+
+    safePlatform = platform
+
+    log("SAFE PLATFORM CREATED")
+
+    return true
+end
+
+local function goSafe()
+    if not createSafePlatform() then
+        return
+    end
+
+    if safeMode then
+        return
+    end
+
+    local root = getRoot()
+
+    if not root then
+        return
+    end
+
+    root.CFrame = safeCFrame
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+
+    safeMode = true
+
+    log("PLAYER SENT TO SAFE PLATFORM")
+end
+
+--==================================================
+-- INSTANT TELEPORT
+--==================================================
+
+local function teleportToChest(chest)
+    if not chest or not chest.Parent then
+        return false
+    end
+
+    local root = getRoot()
+    local humanoid = getHumanoid()
+
+    if not root or not humanoid then
+        return false
+    end
+
+    local savedCollision = {}
+
+    local target = chest.Position
+        + Vector3.new(0, TP_HEIGHT, 0)
+
+    setNoClip(true, savedCollision)
+
+    log("INSTANT TP:", chest:GetAttribute("HSChestId") or chest.Name)
+
+    root.CFrame = CFrame.new(target)
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+
+    task.wait(0.1)
+
+    setNoClip(false, savedCollision)
+
+    task.wait(TP_OPEN_DELAY)
+
+    return chest.Parent ~= nil
+end
+
+--==================================================
+-- SAFE G RELEASE
+--==================================================
+
+local function releaseG()
+    pcall(function()
+        VIM:SendKeyEvent(
+            false,
+            Enum.KeyCode.G,
+            false,
+            game
+        )
+    end)
+end
+
+--==================================================
+-- DAMAGE-AWARE HOLD G
+--==================================================
+
+local function holdGInterruptible(chest)
+    local humanoid = getHumanoid()
+
+    if not humanoid then
+        return "failed"
+    end
+
+    local startHealth = humanoid.Health
+    local startTime = os.clock()
+
+    pcall(function()
+        VIM:SendKeyEvent(
+            true,
+            Enum.KeyCode.G,
+            false,
+            game
+        )
+    end)
+
+    local damaged = false
+
+    while os.clock() - startTime < HOLD_SECONDS do
+        if not chest or not chest.Parent then
+            releaseG()
+            return "opened"
+        end
+
+        if confirmedOpened(chest) then
+            releaseG()
+            return "opened"
+        end
+
+        humanoid = getHumanoid()
+
+        if not humanoid or humanoid.Health <= 0 then
+            releaseG()
+            return "failed"
+        end
+
+        if humanoid.Health < startHealth then
+            damaged = true
+            break
+        end
+
+        task.wait(0.05)
+    end
+
+    releaseG()
+
+    if damaged then
+        log("DAMAGE DETECTED - OPENING INTERRUPTED")
+        return "damaged"
+    end
+
+    return "held"
+end
+
+--==================================================
+-- WAIT FOR DAMAGE RECOVERY
+--==================================================
+
+local function waitAfterDamage(chest)
+    local humanoid = getHumanoid()
+
+    if not humanoid then
+        return false
+    end
+
+    local lastHealth = humanoid.Health
+    local stableTime = 0
+    local startTime = os.clock()
+
+    while os.clock() - startTime < 5 do
+        if not chest or not chest.Parent then
+            return false
+        end
+
+        humanoid = getHumanoid()
+
+        if not humanoid or humanoid.Health <= 0 then
+            return false
+        end
+
+        if humanoid.Health < lastHealth then
+            lastHealth = humanoid.Health
+            stableTime = 0
+        else
+            stableTime += 0.1
+        end
+
+        if stableTime >= DAMAGE_RETRY_DELAY then
+            return true
+        end
+
+        task.wait(0.1)
+    end
+
+    return true
+end
+
+--==================================================
+-- OPEN CHEST WITH DAMAGE RETRIES
+--==================================================
+
+local function openChest(chest)
+    if not chest or not chest.Parent then
+        return false
+    end
+
+    local id = chest:GetAttribute("HSChestId")
+
+    log("TARGET:", id or chest.Name)
+
+    if not teleportToChest(chest) then
+        return false
+    end
+
+    local appeared = false
+
+    for i = 1, PROMPT_TIMEOUT * 10 do
+        if not running or not chest.Parent then
+            return false
+        end
+
+        if confirmedOpened(chest) then
+            return true
+        end
+
+        if prompt.Visible then
+            appeared = true
+            break
+        end
+
+        task.wait(0.1)
+    end
+
+    if not appeared then
+        warnLog("PROMPT NOT FOUND:", id)
+        return false
+    end
+
+    log("DAMAGE-PROTECTED OPEN START:", id or chest.Name)
+
+    local openStart = os.clock()
+    local attempt = 0
+
+    while os.clock() - openStart < OPEN_TIMEOUT do
+        if not running or not chest.Parent then
+            return false
+        end
+
+        if confirmedOpened(chest) then
+            log("CONFIRMED OPEN:", id or chest.Name)
+            return true
+        end
+
+        attempt += 1
+
+        if attempt > MAX_OPEN_ATTEMPTS then
+            warnLog("MAX OPEN ATTEMPTS REACHED:", id)
+            return false
+        end
+
+        log("OPEN ATTEMPT:", attempt, "/", MAX_OPEN_ATTEMPTS)
+
+        local result = holdGInterruptible(chest)
+
+        if result == "opened" then
+            log("CONFIRMED OPEN:", id or chest.Name)
+            return true
+
+        elseif result == "damaged" then
+            log("WAITING AFTER DAMAGE")
+
+            if not waitAfterDamage(chest) then
+                return false
+            end
+
+            log("RETRYING SAME CHEST:", id or chest.Name)
+
+        elseif result == "held" then
+            -- Do not assume success just because G was held.
+            -- Check for a real opened state before another attempt.
+            for i = 1, 10 do
+                if confirmedOpened(chest) then
+                    log("CONFIRMED OPEN:", id or chest.Name)
+                    return true
+                end
+
+                task.wait(0.1)
+            end
+
+            log("NO OPEN CONFIRMATION - RETRYING SAME CHEST")
+
+        else
+            warnLog("OPEN ATTEMPT FAILED")
+            return false
+        end
+    end
+
+    warnLog("OPEN TIMEOUT:", id)
+
+    releaseG()
+    return false
+end
+
+--==================================================
+-- SAME SERVER REJOIN
+--==================================================
+
+local SAME_SERVER_PLACE_ID = game.PlaceId
+local SAME_SERVER_JOB_ID = game.JobId
+
+TeleportService.TeleportInitFailed:Connect(
+    function(failedPlayer, result, message)
+        if failedPlayer == player and rejoining then
+            teleportFailed = true
+
+            warnLog(
+                "TELEPORT FAILED:",
+                result,
+                message
+            )
+        end
+    end
+)
+
+local function rejoin()
+    if rejoining then
+        return
+    end
+
+    rejoining = true
+    running = false
+
+    releaseG()
+
+    log("6/6 CHESTS COMPLETED!")
+    log("REJOINING SAME SERVER...")
+
+    task.wait(REJOIN_DELAY)
+
+    if SAME_SERVER_JOB_ID == "" then
+        warnLog("EMPTY JOB ID - SAME SERVER REJOIN UNAVAILABLE")
+        return
+    end
+
+    while rejoining do
+        teleportFailed = false
+
+        local success, err = pcall(function()
+            TeleportService:TeleportToPlaceInstance(
+                SAME_SERVER_PLACE_ID,
+                SAME_SERVER_JOB_ID,
+                player
+            )
+        end)
+
+        if not success then
+            warnLog("REJOIN ERROR:", err)
+            task.wait(REJOIN_RETRY_DELAY)
+        else
+            log("REJOIN REQUEST SENT")
+
+            local failed = false
+
+            for i = 1, REJOIN_TIMEOUT do
+                if teleportFailed then
+                    failed = true
+                    break
+                end
+
+                task.wait(1)
+            end
+
+            if not failed then
+                log("WAITING FOR SERVER TRANSFER")
+                return
+            end
+
+            warnLog("RETRYING SAME SERVER")
+            task.wait(REJOIN_RETRY_DELAY)
+        end
+    end
+end
+
+--==================================================
+-- AUTO SEEKER / ROUND RESET
+--==================================================
+
+local function checkSeeker()
+    local buttonText = getText(seekerButton)
+
+    local canJoin = seekerButton.Visible
+        and buttonText:find("Join as Seeker", 1, true)
+
+    if canJoin and not seekerClicked then
+        seekerClicked = true
+
+        collected = {}
+        inProgress = {}
+        failedUntil = {}
+
+        openedCount = 0
+        roundLimitReached = false
+        safeMode = false
+
+        log("==============================")
+        log("NEW ROUND")
+        log("COUNTER RESET: 0/6")
+        log("JOINING AS SEEKER")
+        log("==============================")
+
+        pcall(function()
+            firesignal(seekerButton.Activated)
+        end)
+
+    elseif not canJoin then
+        seekerClicked = false
+    end
+end
+
+--==================================================
+-- BACKGROUND WORKER
+--==================================================
+
+local function startChestWorker(chest)
+    if busy or roundLimitReached then
+        return
+    end
+
+    busy = true
+    inProgress[chest] = true
+
+    task.spawn(function()
+        local success = false
+
+        local ok, err = pcall(function()
+            success = openChest(chest)
+        end)
+
+        releaseG()
+
+        inProgress[chest] = nil
+
+        if not ok then
+            warnLog("OPEN WORKER ERROR:", err)
+
+            failedUntil[chest] =
+                os.clock() + FAILED_RETRY_DELAY
+
+        elseif success then
+            collected[chest] = true
+
+            openedCount += 1
+
+            log(
+                "ROUND PROGRESS:",
+                openedCount,
+                "/",
+                MAX_CHESTS
+            )
+
+            if openedCount >= MAX_CHESTS then
+                roundLimitReached = true
+
+                log("ROUND LIMIT REACHED")
+                log("STARTING AUTO REJOIN")
+
+                task.spawn(rejoin)
+            end
+
+        else
+            failedUntil[chest] =
+                os.clock() + FAILED_RETRY_DELAY
+        end
+
+        busy = false
+    end)
+end
+
+--==================================================
+-- MAIN FARM
+--==================================================
+
+log("==============================")
+log("KAIROX AUTO FARM V4 STARTED")
+log("INSTANT TP: ENABLED")
+log("OPEN COOLDOWN:", TP_OPEN_DELAY)
+log("DAMAGE PROTECTION: ENABLED")
+log("SAME CHEST RETRIES: ENABLED")
+log("SAFE PLATFORM: ENABLED")
+log("MAX CHESTS:", MAX_CHESTS)
+log("AUTO RELOAD:", queue and "AVAILABLE" or "UNAVAILABLE")
+log("==============================")
+
+while running do
+    task.wait(CHEST_DELAY)
+
+    checkSeeker()
+
+    if roundLimitReached then
+        continue
+    end
+
+    local chests = getChests()
+
+    if #chests == 0 then
+        if not busy then
+            goSafe()
+        end
+
+        continue
+    end
+
+    safeMode = false
+
+    if not busy then
+        startChestWorker(chests[1])
+    end
+end
+
+releaseG()
+log("KAIROX FARM STOPPED")
+
+--==================================================
 -- KAIROX AUTO FARM V3 + AUTO LOADER
 -- ONE RAW | SAME SERVER REJOIN | AUTO RESTART
 --==================================================
